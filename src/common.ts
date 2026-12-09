@@ -80,7 +80,12 @@ function processSession(): string | undefined {
   if (process.platform === "win32") return undefined;
   let out: string;
   try {
-    out = execFileSync("ps", ["-axo", "pid=,ppid=,lstart=,comm="], { encoding: "utf8", timeout: 2000 });
+    // lstart is localized; the parser below expects the C locale's English dates.
+    out = execFileSync("ps", ["-axo", "pid=,ppid=,lstart=,comm="], {
+      encoding: "utf8",
+      timeout: 2000,
+      env: { ...process.env, LC_ALL: "C" },
+    });
   } catch {
     return undefined;
   }
