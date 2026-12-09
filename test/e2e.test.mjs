@@ -223,6 +223,16 @@ test("sessions: agents don't share a selected tab", async () => {
   await alice("tab", "close", aliceTab);
 });
 
+test("sessions: the default session doesn't depend on the locale", async () => {
+  const sessionWith = async (env) =>
+    JSON.parse(await run({ BROWSERCLI_SESSION: undefined, ...env }, ["status", "--json"])).data.session;
+  const english = await sessionWith({ LC_ALL: "C" });
+  assert.notEqual(english, "default");
+  // Localized `ps` dates (e.g. "Mi.  9 Dez.") must not drop everyone into one shared session.
+  assert.equal(await sessionWith({ LC_ALL: "de_DE.UTF-8" }), english);
+  assert.equal(await sessionWith({ LC_ALL: "fr_FR.UTF-8" }), english);
+});
+
 test("open --window opens a tab in its own window", async () => {
   const windowOf = async (targetId) =>
     JSON.parse(await b("cdp", "Browser.getWindowForTarget", JSON.stringify({ targetId }), "--browser", "--json")).data.windowId;
