@@ -91,6 +91,12 @@ after(async () => {
   rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
 });
 
+test("only the owner can connect to the daemon socket", { skip: process.platform === "win32" }, () => {
+  const sock = join(home, "daemon.sock");
+  assert.ok(existsSync(sock), "daemon socket not under BROWSERCLI_HOME");
+  assert.equal(statSync(sock).mode & 0o777, 0o600);
+});
+
 test("requires an explicit tab", async () => {
   assert.match(await bFails("snapshot"), /no_tab_selected/);
 });

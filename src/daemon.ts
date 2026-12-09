@@ -1,6 +1,6 @@
 // Background process holding the browser connection; serves one JSON request
 // per Unix-socket connection.
-import { existsSync, mkdirSync, unlinkSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
 import { createConnection, createServer, type Socket } from "node:net";
 import { Browser } from "./browser.js";
 import { verbs } from "./commands.js";
@@ -124,7 +124,12 @@ export async function runDaemon() {
     sock.on("error", () => {});
   });
 
-  server.listen(SOCKET_PATH, () => log(`daemon ${process.pid} listening on ${SOCKET_PATH}`));
+  server.listen(SOCKET_PATH, () => {
+    // The socket drives the user's signed-in browser, and may live in a shared
+    // tmpdir when HOME's path is too long, so only its owner may connect.
+    if (process.platform !== "win32") chmodSync(SOCKET_PATH, 0o600);
+    log(`daemon ${process.pid} listening on ${SOCKET_PATH}`);
+  });
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
 }
