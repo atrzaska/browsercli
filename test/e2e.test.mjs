@@ -85,7 +85,12 @@ before(async () => {
 
 after(async () => {
   await b("daemon", "stop").catch(() => {});
-  chrome?.kill();
+  // Chrome keeps writing to its profile until it exits; deleting it earlier fails with ENOTEMPTY.
+  if (chrome && chrome.exitCode === null && chrome.signalCode === null) {
+    const exited = new Promise((r) => chrome.once("exit", r));
+    chrome.kill();
+    await exited;
+  }
   server?.close();
   rmSync(home, { recursive: true, force: true });
   rmSync(profile, { recursive: true, force: true, maxRetries: 5 });
