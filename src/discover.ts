@@ -37,19 +37,28 @@ export function userDataDirs(): string[] {
         "Chromium/User Data",
         "BraveSoftware/Brave-Browser/User Data",
         "Microsoft/Edge/User Data",
+        "Vivaldi/User Data",
       ].map((d) => join(base, d));
     }
     default: {
       const base = join(home, ".config");
       return [
-        "google-chrome",
-        "google-chrome-beta",
-        "google-chrome-unstable",
-        "chromium",
-        "BraveSoftware/Brave-Browser",
-        "microsoft-edge",
-        "vivaldi",
-      ].map((d) => join(base, d));
+        ...[
+          "google-chrome",
+          "google-chrome-beta",
+          "google-chrome-unstable",
+          "chromium",
+          "BraveSoftware/Brave-Browser",
+          "microsoft-edge",
+          "vivaldi",
+        ].map((d) => join(base, d)),
+        // Snap and Flatpak keep profiles inside their sandboxes.
+        join(home, "snap/chromium/common/chromium"),
+        join(home, ".var/app/com.google.Chrome/config/google-chrome"),
+        join(home, ".var/app/org.chromium.Chromium/config/chromium"),
+        join(home, ".var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser"),
+        join(home, ".var/app/com.microsoft.Edge/config/microsoft-edge"),
+      ];
     }
   }
 }
