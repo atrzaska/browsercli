@@ -298,9 +298,13 @@ async function pageInfo(tab: Tab): Promise<{ url: string; title: string }> {
   return evaluate(tab, "({ url: location.href, title: document.title })").catch(() => ({ url: "", title: "" }));
 }
 
-function normalizeUrl(u: string): string {
+// Hosts that rarely have TLS: loopback, *.localhost and private (RFC 1918) IPv4.
+const PLAIN_HTTP_HOST =
+  /^(localhost|[a-z0-9.-]+\.localhost|127(\.\d{1,3}){3}|0\.0\.0\.0|\[::1\]|10(\.\d{1,3}){3}|192\.168(\.\d{1,3}){2}|172\.(1[6-9]|2\d|3[01])(\.\d{1,3}){2})(?=[:/?#]|$)/i;
+
+export function normalizeUrl(u: string): string {
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(u) || /^(about|data|javascript|blob|chrome|mailto):/i.test(u)) return u;
-  if (/^(localhost|127\.|0\.0\.0\.0|\[::1\])/.test(u)) return `http://${u}`;
+  if (PLAIN_HTTP_HOST.test(u)) return `http://${u}`;
   return `https://${u}`;
 }
 
