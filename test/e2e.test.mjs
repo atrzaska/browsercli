@@ -64,6 +64,8 @@ before(async () => {
   home = mkdtempSync(join(tmpdir(), "bcli-"));
   profile = mkdtempSync(join(tmpdir(), "bcli-profile-"));
   server = createServer((req, res) => {
+    const slow = /^\/slow\?ms=(\d+)$/.exec(req.url);
+    if (slow) return setTimeout(() => res.writeHead(200).end("ok"), Number(slow[1]));
     const file = join(fixtures, req.url === "/" ? "index.html" : req.url.slice(1));
     if (!existsSync(file)) return res.writeHead(404).end();
     res.writeHead(200, { "content-type": "text/html" }).end(readFileSync(file));
@@ -156,11 +158,28 @@ test("wait, find, eval, console, capture", async () => {
   await b("click", delayed);
   assert.match(await b("wait", "--text", "Late content", "--timeout", "3000"), /^ok/);
   assert.match(await bFails("wait", "--selector", "#nope", "--timeout", "300"), /timeout/);
+  assert.match(await bFails("wait", "--fn", "() => false", "--timeout", "300"), /timeout/);
+  assert.match(await b("wait", "--fn", "async () => document.title === 'Test Page'"), /^ok/);
   assert.equal(JSON.parse(await b("eval", "await Promise.resolve({ n: 42 })", "--json")).data.value.n, 42);
   assert.match(await b("console"), /\[warning\] careful/);
   const shot = JSON.parse(await b("screenshot", "--json"));
   assert.ok(existsSync(shot.path));
   assert.equal(readFileSync(shot.path).subarray(1, 4).toString(), "PNG");
+});
+
+test("locators and settling: chain steps of a late-rendering flow without snapshots", async () => {
+  // The first screen renders 300ms after load; open waits for it.
+  await b("open", `${base}/wizard.html`);
+  assert.match(await b("snapshot", "--interactive-only"), /button "Spanish"/);
+  // Exact name beats the substring match; the output names the element it picked.
+  assert.match(await b("click", "text=spanish"), /→ \[@e\d+\] button "Spanish"/);
+  // The click settled through the loading screen and slow request: step 2 is already there.
+  assert.match(await b("snapshot", "--interactive-only"), /textbox "Email"/);
+  // Continue starts disabled; the click waits for it to enable.
+  await b("fill", 'role=textbox[name="Email"]', "a@b.c");
+  await b("click", "role=button[name=Continue]");
+  assert.match(await b("text"), /Welcome aboard/);
+  assert.match(await bFails("click", "text=Nope", "--timeout", "300"), /not_found/);
 });
 
 test("record: frames, timeline, video", async () => {

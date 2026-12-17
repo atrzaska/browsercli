@@ -214,6 +214,73 @@ export function findNodes(tab: Tab, nodes: AXNode[], query: string, by: "text" |
   return out;
 }
 
+export interface Locator {
+  kind: "text" | "role";
+  role?: string;
+  name?: string;
+}
+
+// `text=Sign up` or `role=button[name="Sign up"]` (also `role=link`), else undefined.
+export function parseLocator(s: string): Locator | undefined {
+  if (s.startsWith("text=")) return { kind: "text", name: unquote(s.slice(5)) };
+  const m = /^role=([\w-]+)(?:\[name=(.*)\])?$/.exec(s);
+  if (m) return { kind: "role", role: m[1].toLowerCase(), name: m[2] === undefined ? undefined : unquote(m[2]) };
+  return undefined;
+}
+
+const unquote = (s: string) => {
+  const t = s.trim();
+  return /^(["']).*\1$/.test(t) ? t.slice(1, -1) : t;
+};
+
+export interface LocatedNode {
+  node: AXNode;
+  disabled: boolean;
+}
+
+// Elements matching a locator, best first: exact (case-insensitive) name
+// matches before substring ones, interactive elements before others, then
+// document order. Text hits resolve to their nearest element.
+export function locateNodes(nodes: AXNode[], loc: Locator): LocatedNode[] {
+  const byId = new Map(nodes.map((n) => [n.nodeId, n]));
+  const want = loc.name === undefined ? undefined : clean(loc.name).toLowerCase();
+  const scored: { node: AXNode; score: number; order: number }[] = [];
+  const seen = new Set<number>();
+  const elementFor = (n: AXNode): AXNode | undefined => {
+    let cur: AXNode | undefined = n.parentId ? byId.get(n.parentId) : undefined;
+    while (cur && (cur.ignored || TEXT_ROLES.has(cur.role?.value ?? "") || (TRANSPARENT_ROLES.has(cur.role?.value ?? "") && !axValue(cur.name)))) {
+      cur = cur.parentId ? byId.get(cur.parentId) : undefined;
+    }
+    return cur;
+  };
+  nodes.forEach((n, order) => {
+    if (n.ignored) return;
+    let role = n.role?.value ?? "";
+    if (role === "RootWebArea" || SKIP_ROLES.has(role)) return;
+    if (loc.kind === "role" && role.toLowerCase() !== loc.role) return;
+    let exact = true;
+    if (want !== undefined) {
+      const name = axValue(n.name).toLowerCase();
+      if (!name.includes(want)) return;
+      exact = name === want;
+    }
+    let el: AXNode | undefined = n;
+    if (TEXT_ROLES.has(role)) {
+      el = elementFor(n);
+      role = el?.role?.value ?? "";
+      if (!el || role === "RootWebArea") return;
+    }
+    if (el.backendDOMNodeId === undefined || seen.has(el.backendDOMNodeId)) return;
+    seen.add(el.backendDOMNodeId);
+    scored.push({ node: el, score: (exact ? 2 : 0) + (INTERACTIVE_ROLES.has(role) ? 1 : 0), order });
+  });
+  scored.sort((a, b) => b.score - a.score || a.order - b.order);
+  return scored.map(({ node }) => ({
+    node,
+    disabled: !!node.properties?.some((p) => p.name === "disabled" && p.value.value),
+  }));
+}
+
 // Line diff (LCS) between two snapshots; falls back to set difference when large.
 export function diffLines(a: string[], b: string[]): string[] {
   if (a.length * b.length > 4_000_000) {

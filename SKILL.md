@@ -33,7 +33,19 @@ browsercli snapshot --diff              # see only what changed
   `eval` scraping. Rich editors (Slack's composer, etc.) show up as `textbox`,
   and `fill` works on them.
 - `text` gives the page's readable text, and `get --what text|html|value|url|title|box --ref REF` reads one element.
-- A CSS selector works anywhere a ref does (`click "#submit"`), but refs are preferred.
+- Anywhere a ref works, a **locator** works too, with no snapshot needed:
+  `text=Sign up` (name or visible text) or `role=button[name="Sign up"]`.
+  Exact matches beat substring ones (case-insensitive); the output shows which
+  element it picked (`→ [@e12] button "Sign up"`). Act verbs wait up to
+  `--timeout` (default 10s) for an enabled match, so chain the steps you can
+  predict in one shell command and snapshot only when you need to look:
+  ```sh
+  browsercli click "text=Spanish" && browsercli click "text=Continue" && \
+    browsercli fill "role=textbox[name=Email]" a@b.c && browsercli snapshot --interactive-only
+  ```
+- A CSS selector also works anywhere a ref does (`click "#submit"`), and act verbs wait for it too.
+- Act verbs return once the page has settled (DOM quiet, network idle; max 5s),
+  so a `snapshot` right after shows the result, not a half-rendered page.
 
 ## Targeting
 
@@ -56,17 +68,19 @@ Nothing is guessed from what the user is looking at.
 - `tab new URL` / `tab close [ID]` manage tabs. `tab switch ID` also brings the tab to the front.
 - New tabs open in the background so the user's focus is not stolen. In a
   background tab, `click`/`hover`/`scroll` use DOM-dispatched events (output
-  says "synthetic events"). If a site rejects untrusted events, `tab switch` to
-  bring it to the front and retry.
+  says "synthetic events"), and Chrome pauses animations and timers there, so
+  animated apps (onboarding flows, wizards) may not advance. For those, open
+  with `open URL --new --front` (or `tab switch ID`) and keep the window visible.
 
 ## Waiting
 
-Act verbs (`click`, `press`) already wait for a navigation they trigger. For anything else:
+Act verbs (`click`, `fill`, `press`, …) already wait for a navigation they trigger
+and for the page to settle, and locators wait for their element. For anything else:
 
 ```sh
 browsercli wait --text "Order confirmed"
 browsercli wait --selector ".results" [--state hidden]
-browsercli wait --url "*/checkout/*"
+browsercli wait --url "*/checkout/*"          # substring, or * as wildcard (no other glob syntax)
 browsercli wait --load
 browsercli wait --fn "() => window.appReady"   # --timeout MS (default 30000)
 ```

@@ -6,7 +6,7 @@ import type { CDPEvent } from "./cdp.js";
 import { CliError, HOME, sleep, untrusted, type Capture, type Flags } from "./common.js";
 import { pressCombo } from "./keys.js";
 import { Recorder } from "./recorder.js";
-import { diffLines, findNodes, renderSnapshot } from "./snapshot.js";
+import { diffLines, findNodes, lineFor, locateNodes, parseLocator, renderSnapshot } from "./snapshot.js";
 
 export interface Ctx {
   browser: Browser;
@@ -24,6 +24,12 @@ export interface Output {
 type Handler = (c: Ctx) => Promise<Output>;
 
 const DEFAULT_WAIT_TIMEOUT = 30_000;
+// How long a text=/role= locator waits for its element to appear.
+const DEFAULT_LOCATE_TIMEOUT = 10_000;
+// An action counts as done once the DOM has been quiet for SETTLE_QUIET_MS
+// with no requests in flight, or after SETTLE_MAX_MS.
+const SETTLE_QUIET_MS = 200;
+const SETTLE_MAX_MS = 5_000;
 
 // ---------- flag/arg helpers ----------
 
@@ -106,8 +112,16 @@ async function callOn<T = any>(tab: Tab, objectId: string, fn: string, ...args: 
 
 const REF_RE = /^@?(e\d+)$/;
 
-// Resolves a snapshot ref (@e3 / e3) or, as a fallback, a CSS selector.
-async function resolveElement(tab: Tab, ref: string): Promise<string> {
+interface Located {
+  objectId: string;
+  // What a text=/role= locator resolved to, e.g. ` → @e12 button "Sign up"`.
+  note: string;
+}
+
+// Resolves a snapshot ref (@e3 / e3), a text=/role= locator (waiting up to
+// timeoutMs for it to appear) or, as a fallback, a CSS selector. With
+// `actionable`, locators skip disabled elements and wait for an enabled one.
+async function locate(tab: Tab, ref: string, opts: { timeoutMs?: number; actionable?: boolean } = {}): Promise<Located> {
   const m = REF_RE.exec(ref);
   if (m) {
     const backendNodeId = tab.refs.get(m[1]);
@@ -119,16 +133,58 @@ async function resolveElement(tab: Tab, ref: string): Promise<string> {
     try {
       const { object } = await tab.send("DOM.resolveNode", { backendNodeId });
       if (!object.objectId) throw stale;
-      return object.objectId;
+      return { objectId: object.objectId, note: "" };
     } catch {
       throw stale;
     }
   }
-  const r = await tab.send("Runtime.evaluate", { expression: `document.querySelector(${JSON.stringify(ref)})` });
-  if (r.exceptionDetails) throw new CliError("bad_selector", `invalid ref or CSS selector: ${ref}`);
-  if (!r.result.objectId) throw new CliError("not_found", `no element matches ${ref}`);
-  return r.result.objectId;
+  const loc = parseLocator(ref);
+  if (loc) {
+    const deadline = Date.now() + (opts.timeoutMs ?? DEFAULT_LOCATE_TIMEOUT);
+    let onlyDisabled = false;
+    while (true) {
+      if (tab.dialog) throw new CliError("dialog_open", `a ${tab.dialog.type} dialog is open; run \`browsercli dialog accept|dismiss\``);
+      const all = locateNodes(await axTree(tab).catch(() => []), loc);
+      const matches = opts.actionable ? all.filter((x) => !x.disabled) : all;
+      onlyDisabled = all.length > 0 && matches.length === 0;
+      for (const { node } of matches) {
+        const backendNodeId = node.backendDOMNodeId!;
+        const { object } = await tab.send("DOM.resolveNode", { backendNodeId }).catch(() => ({ object: { objectId: undefined } }));
+        if (!object.objectId) continue;
+        const r = tab.refFor(backendNodeId);
+        const more = matches.length > 1 ? ` (first of ${matches.length} matches)` : "";
+        return { objectId: object.objectId, note: ` → ${lineFor(node, r)}${more}` };
+      }
+      if (Date.now() > deadline) {
+        throw new CliError(
+          "not_found",
+          onlyDisabled
+            ? `${ref} only matches disabled elements; wait for the page to enable it, or snapshot to see why`
+            : `no element matches ${ref}; run \`browsercli snapshot\` to see what's on the page`,
+        );
+      }
+      await sleep(150);
+    }
+  }
+  // CSS selector; act verbs wait for it like they do for locators.
+  const deadline = Date.now() + (opts.actionable ? (opts.timeoutMs ?? DEFAULT_LOCATE_TIMEOUT) : 0);
+  while (true) {
+    const r = await tab.send("Runtime.evaluate", { expression: `document.querySelector(${JSON.stringify(ref)})` }).catch(() => undefined);
+    if (r?.exceptionDetails) throw new CliError("bad_selector", `invalid ref, locator or CSS selector: ${ref}`);
+    if (r?.result.objectId) return { objectId: r.result.objectId, note: "" };
+    if (Date.now() >= deadline) throw new CliError("not_found", `no element matches ${ref}`);
+    if (tab.dialog) throw new CliError("dialog_open", `a ${tab.dialog.type} dialog is open; run \`browsercli dialog accept|dismiss\``);
+    await sleep(150);
+  }
 }
+
+async function resolveElement(tab: Tab, ref: string, timeoutMs?: number): Promise<string> {
+  return (await locate(tab, ref, { timeoutMs })).objectId;
+}
+
+// For act verbs: locators wait for an enabled element, up to --timeout.
+const locateTarget = (c: Ctx, tab: Tab, ref: string) =>
+  locate(tab, ref, { actionable: true, timeoutMs: num(c.flags, "timeout", DEFAULT_LOCATE_TIMEOUT) });
 
 async function centerOf(tab: Tab, objectId: string): Promise<{ x: number; y: number }> {
   await tab.send("DOM.scrollIntoViewIfNeeded", { objectId }).catch(() => {});
@@ -233,8 +289,52 @@ async function clickElement(tab: Tab, objectId: string, count: number): Promise<
   return "";
 }
 
-// Runs an action and, if it kicked off a main-frame navigation, waits for the load.
-async function withNavWatch(tab: Tab, action: () => Promise<void>): Promise<string> {
+// Milliseconds since the page's DOM last changed, and how many finite CSS
+// animations/transitions are running (apps often animate a screen out before
+// swapping in the next one; infinite ones like spinners don't count).
+// Installs a MutationObserver on first use; timing happens here in the daemon
+// because Chrome throttles timers in background tabs to once a second.
+const PAGE_ACTIVITY_EXPR = `(() => {
+  const key = Symbol.for("browsercli.settle");
+  let s = window[key];
+  if (!s) {
+    s = window[key] = { last: Date.now() };
+    new MutationObserver(() => (s.last = Date.now())).observe(document, {
+      subtree: true, childList: true, characterData: true,
+      attributes: true, attributeFilter: ["disabled", "hidden", "aria-hidden", "aria-disabled", "aria-busy", "aria-expanded", "value", "open"],
+    });
+  }
+  const animating = document.getAnimations().filter((a) => {
+    if (a.playState !== "running") return false;
+    const end = a.effect && a.effect.getComputedTiming().endTime;
+    return typeof end === "number" && Number.isFinite(end);
+  }).length;
+  return { quietFor: Date.now() - s.last, animating };
+})()`;
+
+// Waits until the page settles after an action: DOM quiet, no finite
+// animations running and no requests in flight, so the next snapshot shows the result instead of a half-rendered page.
+// Gives up after maxMs (busy pages never fully settle) or when a dialog opens.
+async function settle(tab: Tab, maxMs = SETTLE_MAX_MS): Promise<void> {
+  const deadline = Date.now() + maxMs;
+  while (Date.now() < deadline && !tab.dialog) {
+    const call = tab.send("Runtime.evaluate", { expression: PAGE_ACTIVITY_EXPR, returnByValue: true }, 2_000);
+    try {
+      if (await raceDialog(tab, call)) return;
+      const v = (await call).result?.value as { quietFor: number; animating: number } | undefined;
+      if (v && v.quietFor >= SETTLE_QUIET_MS && v.animating === 0 && tab.pendingRequests() === 0) return;
+    } catch {
+      // Context destroyed by a navigation: keep waiting on the new document.
+    }
+    await sleep(50);
+  }
+}
+
+const noSettle = (c: Ctx) => bool(c.flags, "no-settle");
+
+// Runs an action, waits for any main-frame navigation it kicked off, then for
+// the page to settle.
+async function withNavWatch(tab: Tab, action: () => Promise<void>, opts: { settle?: boolean } = {}): Promise<string> {
   let started = false;
   let newDoc = false;
   let sameDoc = false;
@@ -258,13 +358,18 @@ async function withNavWatch(tab: Tab, action: () => Promise<void>): Promise<stri
   });
   try {
     if (await raceDialog(tab, action())) return dialogNote(tab);
-    await sleep(150);
+    if (opts.settle === false) await sleep(150);
+    else await settle(tab);
     if (tab.dialog) return dialogNote(tab);
     // SPA routers also fire frameStartedLoading; only wait if a document is coming.
-    if (started && !sameDoc && !loaded) await Promise.race([loadP, sleep(10_000)]);
+    if (started && !sameDoc && !loaded) {
+      await Promise.race([loadP, sleep(10_000)]);
+      if (opts.settle !== false) await settle(tab);
+    }
   } finally {
     off();
   }
+  if (tab.dialog) return dialogNote(tab);
   if (!newDoc && !sameDoc) return "";
   const url = await evaluate<string>(tab, "location.href").catch(() => "");
   return newDoc
@@ -318,6 +423,7 @@ async function navigate(tab: Tab, url: string, timeoutMs: number): Promise<strin
     },
     timeoutMs,
   );
+  if (loaded) await settle(tab);
   const info = await pageInfo(tab);
   return `${info.url} — ${JSON.stringify(info.title)}${loaded ? "" : " (still loading)"}`;
 }
@@ -487,13 +593,16 @@ const tabVerbs: Record<string, Handler> = {
   async new(c) {
     const url = normalizeUrl(c.args[1] ?? "about:blank");
     const conn = await c.browser.connection();
-    const { targetId } = await conn.send("Target.createTarget", { url, background: true, newWindow: bool(c.flags, "window") });
+    const front = bool(c.flags, "front");
+    const { targetId } = await conn.send("Target.createTarget", { url, background: !front, newWindow: bool(c.flags, "window") });
+    if (front) await conn.send("Target.activateTarget", { targetId });
     c.session.currentTargetId = targetId;
     const tab = await c.browser.tab(targetId);
     await waitForInitialLoad(tab, url, num(c.flags, "timeout", DEFAULT_WAIT_TIMEOUT));
+    await settle(tab);
     const info = await pageInfo(tab);
     return {
-      text: `opened tab ${shortId(targetId)}${bool(c.flags, "window") ? " in a new window" : ""} (now selected): ${info.url} — ${JSON.stringify(info.title)}`,
+      text: `opened tab ${shortId(targetId)}${bool(c.flags, "window") ? " in a new window" : ""}${front ? " in the foreground" : ""} (now selected): ${info.url} — ${JSON.stringify(info.title)}`,
       data: { id: shortId(targetId), targetId, window: bool(c.flags, "window"), ...info },
     };
   },
@@ -601,6 +710,7 @@ export const verbs: Record<string, Handler> = {
   async reload(c) {
     const tab = await getTab(c);
     const loaded = await navigateAndWait(tab, async () => void (await tab.send("Page.reload", {})), num(c.flags, "timeout", DEFAULT_WAIT_TIMEOUT));
+    if (loaded) await settle(tab);
     const info = await pageInfo(tab);
     return { text: `reloaded ${info.url}${loaded ? "" : " (still loading)"}` };
   },
@@ -808,64 +918,73 @@ export const verbs: Record<string, Handler> = {
   async click(c) {
     const ref = arg(c, 0, "REF");
     const tab = await getTab(c);
-    const id = await resolveElement(tab, ref);
+    const el = await locateTarget(c, tab, ref);
     let note = "";
     const nav = await withNavWatch(tab, async () => {
-      note = await clickElement(tab, id, bool(c.flags, "double") ? 2 : 1);
-    });
-    return { text: `clicked ${ref}${note}${nav}` };
+      note = await clickElement(tab, el.objectId, bool(c.flags, "double") ? 2 : 1);
+    }, { settle: !noSettle(c) });
+    return { text: `clicked ${ref}${el.note}${note}${nav}` };
   },
 
   async hover(c) {
     const ref = arg(c, 0, "REF");
     const tab = await getTab(c);
-    const id = await resolveElement(tab, ref);
-    if (await isHidden(tab)) {
-      await callOn(tab, id, SYNTHETIC_HOVER_FN);
-      return { text: `hovering ${ref}${SYNTHETIC_NOTE}` };
-    }
-    const { x, y } = await centerOf(tab, id);
-    await tab.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
-    return { text: `hovering ${ref}` };
+    const el = await locateTarget(c, tab, ref);
+    let note = "";
+    const nav = await withNavWatch(tab, async () => {
+      if (await isHidden(tab)) {
+        await callOn(tab, el.objectId, SYNTHETIC_HOVER_FN);
+        note = SYNTHETIC_NOTE;
+        return;
+      }
+      const { x, y } = await centerOf(tab, el.objectId);
+      await tab.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+    }, { settle: !noSettle(c) });
+    return { text: `hovering ${ref}${el.note}${note}${nav}` };
   },
 
   async focus(c) {
     const ref = arg(c, 0, "REF");
     const tab = await getTab(c);
-    await tab.send("DOM.focus", { objectId: await resolveElement(tab, ref) });
-    return { text: `focused ${ref}` };
+    const el = await locateTarget(c, tab, ref);
+    await tab.send("DOM.focus", { objectId: el.objectId });
+    return { text: `focused ${ref}${el.note}` };
   },
 
   async clear(c) {
     const ref = arg(c, 0, "REF");
     const tab = await getTab(c);
-    const id = await resolveElement(tab, ref);
-    const kind = await callOn<string>(tab, id, FILL_KIND_FN);
+    const el = await locateTarget(c, tab, ref);
+    const kind = await callOn<string>(tab, el.objectId, FILL_KIND_FN);
     if (kind !== "text" && kind !== "editable") throw new CliError("not_fillable", "element is not a text field");
-    await callOn(tab, id, CLEAR_FN);
-    return { text: `cleared ${ref}` };
+    const nav = await withNavWatch(tab, () => callOn(tab, el.objectId, CLEAR_FN), { settle: !noSettle(c) });
+    return { text: `cleared ${ref}${el.note}${nav}` };
   },
 
   async check(c) {
     const ref = arg(c, 0, "REF");
     const tab = await getTab(c);
-    await setChecked(tab, await resolveElement(tab, ref), true);
-    return { text: `checked ${ref}` };
+    const el = await locateTarget(c, tab, ref);
+    const nav = await withNavWatch(tab, () => setChecked(tab, el.objectId, true), { settle: !noSettle(c) });
+    return { text: `checked ${ref}${el.note}${nav}` };
   },
 
   async uncheck(c) {
     const ref = arg(c, 0, "REF");
     const tab = await getTab(c);
-    await setChecked(tab, await resolveElement(tab, ref), false);
-    return { text: `unchecked ${ref}` };
+    const el = await locateTarget(c, tab, ref);
+    const nav = await withNavWatch(tab, () => setChecked(tab, el.objectId, false), { settle: !noSettle(c) });
+    return { text: `unchecked ${ref}${el.note}${nav}` };
   },
 
   async fill(c) {
     const ref = arg(c, 0, "REF");
     const value = arg(c, 1, "VALUE");
     const tab = await getTab(c);
-    const msg = await fillElement(tab, await resolveElement(tab, ref), value);
-    return { text: `${ref}: ${msg}` };
+    const el = await locateTarget(c, tab, ref);
+    let msg = "";
+    const nav = await withNavWatch(tab, async () => void (msg = await fillElement(tab, el.objectId, value)), { settle: !noSettle(c) });
+    return { text: `${ref}: ${msg}${el.note}${nav}` };
   },
 
   async "fill-form"(c) {
@@ -881,28 +1000,31 @@ export const verbs: Record<string, Handler> = {
       : Object.entries(spec as object);
     const tab = await getTab(c);
     const lines: string[] = [];
-    for (const [ref, value] of entries) {
-      const id = await resolveElement(tab, ref);
-      if (typeof value === "boolean") {
-        await setChecked(tab, id, value);
-        lines.push(`${ref}: ${value ? "checked" : "unchecked"}`);
-      } else if (Array.isArray(value)) {
-        const picked = await callOn<string[]>(tab, id, SELECT_FN, value.map(String));
-        lines.push(`${ref}: selected ${JSON.stringify(picked)}`);
-      } else {
-        lines.push(`${ref}: ${await fillElement(tab, id, String(value ?? ""))}`);
+    const nav = await withNavWatch(tab, async () => {
+      for (const [ref, value] of entries) {
+        const { objectId: id, note } = await locateTarget(c, tab, ref);
+        if (typeof value === "boolean") {
+          await setChecked(tab, id, value);
+          lines.push(`${ref}: ${value ? "checked" : "unchecked"}${note}`);
+        } else if (Array.isArray(value)) {
+          const picked = await callOn<string[]>(tab, id, SELECT_FN, value.map(String));
+          lines.push(`${ref}: selected ${JSON.stringify(picked)}${note}`);
+        } else {
+          lines.push(`${ref}: ${await fillElement(tab, id, String(value ?? ""))}${note}`);
+        }
       }
-    }
-    return { text: lines.join("\n") };
+    }, { settle: !noSettle(c) });
+    return { text: lines.join("\n") + nav };
   },
 
   async press(c) {
     const key = arg(c, 0, "KEY");
     const tab = await getTab(c);
     const ref = str(c.flags, "ref");
-    if (ref) await tab.send("DOM.focus", { objectId: await resolveElement(tab, ref) });
-    const nav = await withNavWatch(tab, () => pressCombo(tab, key));
-    return { text: `pressed ${key}${nav}` };
+    const el = ref ? await locateTarget(c, tab, ref) : undefined;
+    if (el) await tab.send("DOM.focus", { objectId: el.objectId });
+    const nav = await withNavWatch(tab, () => pressCombo(tab, key), { settle: !noSettle(c) });
+    return { text: `pressed ${key}${el?.note ?? ""}${nav}` };
   },
 
   async scroll(c) {
@@ -938,9 +1060,11 @@ export const verbs: Record<string, Handler> = {
     const values = c.args.slice(1);
     if (!values.length) throw new CliError("bad_args", "missing VALUE");
     const tab = await getTab(c);
-    const picked = await callOn<string[]>(tab, await resolveElement(tab, ref), SELECT_FN, values);
+    const el = await locateTarget(c, tab, ref);
+    let picked: string[] = [];
+    const nav = await withNavWatch(tab, async () => void (picked = await callOn<string[]>(tab, el.objectId, SELECT_FN, values)), { settle: !noSettle(c) });
     if (!picked.length) throw new CliError("not_found", `no option matching ${JSON.stringify(values)}`);
-    return { text: `${ref}: selected ${JSON.stringify(picked)}`, data: picked };
+    return { text: `${ref}: selected ${JSON.stringify(picked)}${el.note}${nav}`, data: picked };
   },
 
   async upload(c) {
@@ -948,8 +1072,9 @@ export const verbs: Record<string, Handler> = {
     const files = list(c.flags, "files");
     if (!files.length) throw new CliError("bad_args", "missing --files PATH...");
     const tab = await getTab(c);
-    await tab.send("DOM.setFileInputFiles", { files, objectId: await resolveElement(tab, ref) });
-    return { text: `${ref}: attached ${files.length} file(s)` };
+    const el = await locateTarget(c, tab, ref);
+    const nav = await withNavWatch(tab, async () => void (await tab.send("DOM.setFileInputFiles", { files, objectId: el.objectId })), { settle: !noSettle(c) });
+    return { text: `${ref}: attached ${files.length} file(s)${el.note}${nav}` };
   },
 
   async dialog(c) {
@@ -1123,7 +1248,8 @@ export const verbs: Record<string, Handler> = {
       what = "page load";
     } else if (fn !== undefined) {
       // Accepts an expression or a function (sync or async) returning a truthy value.
-      expr = `(async () => { const v = (${fn}); return !!(typeof v === "function" ? await v() : await v); })()`;
+      // replMode only awaits a top-level `await`, not a returned promise.
+      expr = `await (async () => { const v = (${fn}); return !!(typeof v === "function" ? await v() : await v); })()`;
       what = "function";
     } else {
       throw new CliError("bad_args", "wait needs one of --text, --selector, --url, --load, --fn");
@@ -1154,6 +1280,7 @@ async function history(c: Ctx, delta: number): Promise<Output> {
     async () => void (await tab.send("Page.navigateToHistoryEntry", { entryId: entry.id })),
     num(c.flags, "timeout", DEFAULT_WAIT_TIMEOUT),
   );
+  if (loaded) await settle(tab);
   const info = await pageInfo(tab);
   return { text: `${delta < 0 ? "back" : "forward"} to ${info.url} — ${JSON.stringify(info.title)}${loaded ? "" : " (still loading)"}` };
 }

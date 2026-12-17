@@ -1,0 +1,23 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Wizard</title></head><body>
+<main id="app"></main>
+<script>
+  // Mimics an SPA onboarding flow: each screen renders only after a slow
+  // request, and Continue only enables after async (server) validation.
+  const app = document.getElementById('app');
+  const slow = (ms) => fetch('/slow?ms=' + ms);
+  function step1() {
+    app.innerHTML = '<h1>Pick a language</h1><button id="es">Spanish</button><button>Spanish (Mexico)</button><button>German</button>';
+    document.getElementById('es').onclick = () => {
+      app.innerHTML = '<p>Loading...</p>';
+      slow(600).then(step2);
+    };
+  }
+  function step2() {
+    app.innerHTML = '<h1>Your email</h1><label>Email <input id="email"></label><button id="go" disabled>Continue</button>';
+    const go = document.getElementById('go');
+    document.getElementById('email').oninput = (e) => slow(400).then(() => (go.disabled = !e.target.value.includes('@')));
+    go.onclick = () => slow(300).then(() => (app.innerHTML = '<h1>Welcome aboard</h1>'));
+  }
+  slow(300).then(step1);
+</script>
+</body></html>
