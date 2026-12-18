@@ -16,7 +16,7 @@ Setup (once): open chrome://inspect/#remote-debugging in Chrome and enable
 Or launch Chrome with --remote-debugging-port=9222 and run \`browsercli connect --port 9222\`.
 
 Usage:
-  browsercli open URL [--tab ID] [--new | --window]
+  browsercli open URL [--tab ID] [--new | --window] [--front]
   browsercli back|forward|reload [--tab ID]
   browsercli snapshot [--interactive-only] [--depth N] [--scope REF|SELECTOR] [--diff] [--tab ID]
   browsercli text [--tab ID]
@@ -40,13 +40,13 @@ Usage:
   browsercli dialog [status|accept|dismiss] [--text TEXT] [--tab ID]
   browsercli eval SCRIPT [--tab ID]
   browsercli resize WIDTH HEIGHT [--tab ID]     # resizes the browser window
-  browsercli wait (--text TEXT|--selector SEL|--url URL|--load|--fn JS) [--state visible|hidden] [--timeout MS] [--tab ID]
+  browsercli wait (--text TEXT|--selector SEL|--url URL|--load|--fn JS)   # --url: substring, or * wildcards [--state visible|hidden] [--timeout MS] [--tab ID]
   browsercli cdp METHOD [PARAMS_JSON] [--browser] [--tab ID]   # raw DevTools Protocol call
   browsercli record start [URL] [--fps N] [--max-seconds N] [--size WxH]   # opens a new window and records it
   browsercli record stop [--out DIR] [--max-frames N] [--close]          # writes timeline.md, frames/, video.mp4
   browsercli record status
   browsercli tab list
-  browsercli tab new [URL] [--window]
+  browsercli tab new [URL] [--window] [--front]
   browsercli tab switch ID
   browsercli tab close [ID] [--force]
   browsercli connect [--port N | --ws URL | --user-data-dir DIR]
@@ -62,7 +62,8 @@ Targeting:
   \`open URL\` navigates the selected tab, or opens a new background tab when
   none is selected (or with --new). --window opens it in a new browser window
   instead, leaving the user's windows alone. New tabs and windows open in the
-  background and do not steal focus; only \`tab switch\` brings a tab to the front.
+  background and do not steal focus, unless you pass --front; \`tab switch\`
+  also brings a tab to the front.
 
 Sessions:
   Each caller has its own selected tab and recording, keyed by --session, else
@@ -76,8 +77,19 @@ Sessions:
 Refs:
   \`snapshot\` prints elements like \`[@e3] button "Submit"\`. Pass \`@e3\` or \`e3\`
   to act verbs. Refs stay valid until the page navigates; then act verbs fail
-  with stale_ref: re-run \`snapshot\` and retry. A CSS selector also works
-  wherever a REF is expected.
+  with stale_ref: re-run \`snapshot\` and retry.
+  A locator also works wherever a REF is expected, without a snapshot first:
+    text=Sign up                   element whose name or text is "Sign up"
+    role=button[name="Sign up"]    by ARIA role (and name)
+  Exact matches win over substring ones (case-insensitive). Act verbs wait up
+  to --timeout (default 10000ms) for an enabled match, so known steps can be
+  chained: \`click "text=Next" && fill "role=textbox[name=Email]" a@b.c\`.
+  A CSS selector works too.
+
+Settling:
+  Act verbs and navigation return once the page has settled: the DOM has been
+  quiet for 200ms with no requests in flight (at most 5s). A snapshot right
+  after shows the result. --no-settle skips this.
 
 Recording:
   \`record start\` opens a separate window (URL, or the selected tab's page) and
@@ -93,7 +105,7 @@ Output:
 
 const BOOL_FLAGS = new Set([
   "json", "interactive-only", "diff", "double", "clear", "load", "full",
-  "secure", "http-only", "new", "window", "browser", "help", "close", "force", "version",
+  "secure", "http-only", "new", "window", "browser", "help", "close", "force", "version", "no-settle", "front",
 ]);
 const MULTI_FLAGS = new Set(["files"]);
 const PATH_FLAGS = new Set(["out", "user-data-dir"]);

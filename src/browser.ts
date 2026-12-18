@@ -8,6 +8,7 @@ import { discoverEndpoint, type ConnectOpts } from "./discover.js";
 import type { Recorder } from "./recorder.js";
 
 const BUFFER_LIMIT = 1000;
+const LONG_LIVED_TYPES = new Set(["WebSocket", "EventSource", "Ping", "Media"]);
 const CONNECT_TIMEOUT = 60_000;
 
 export interface ConsoleEntry {
@@ -39,6 +40,8 @@ export class Tab {
   console: ConsoleEntry[] = [];
   network: NetworkEntry[] = [];
   private networkById = new Map<string, NetworkEntry>();
+  // Requests still loading (requestId -> start time), so actions can wait for the network to go quiet.
+  private inflight = new Map<string, number>();
   dialog?: Dialog;
   mainFrameId = "";
 
@@ -90,6 +93,17 @@ export class Tab {
     this.push(this.console, entry);
   }
 
+  // Requests that have been loading for a while are long-polls or streams; they never "finish".
+  pendingRequests(maxAgeMs = 3000): number {
+    const now = Date.now();
+    let n = 0;
+    for (const [id, started] of this.inflight) {
+      if (now - started < maxAgeMs) n++;
+      else this.inflight.delete(id);
+    }
+    return n;
+  }
+
   private push<T>(arr: T[], item: T): T | undefined {
     arr.push(item);
     return arr.length > BUFFER_LIMIT ? arr.shift() : undefined;
@@ -130,6 +144,7 @@ export class Tab {
           type: p.type,
         };
         this.networkById.set(p.requestId, entry);
+        if (!LONG_LIVED_TYPES.has(p.type)) this.inflight.set(p.requestId, Date.now());
         const dropped = this.push(this.network, entry);
         if (dropped && this.networkById.get(dropped.requestId) === dropped) this.networkById.delete(dropped.requestId);
         break;
@@ -142,7 +157,11 @@ export class Tab {
         }
         break;
       }
+      case "Network.loadingFinished":
+        this.inflight.delete(p.requestId);
+        break;
       case "Network.loadingFailed": {
+        this.inflight.delete(p.requestId);
         const ent = this.networkById.get(p.requestId);
         if (ent) ent.failed = p.canceled ? "canceled" : p.errorText;
         break;

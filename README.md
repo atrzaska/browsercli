@@ -128,8 +128,12 @@ window uncovered. Options: `--fps` (default 5), `--max-seconds` (default 120), `
   a tab to the front for real input.
 - **Refs.** `snapshot` labels elements `[@e3]`. Refs stay valid until the page navigates.
   Old refs then fail with `stale_ref` instead of silently hitting a different element.
-- **Navigation-aware actions.** `click`/`press` wait for any page load they trigger and
-  report it. If a JavaScript `alert`/`confirm` opens, the command returns immediately
+- **Locators.** `text=Sign up` or `role=button[name="Sign up"]` work wherever a ref does,
+  without a snapshot first, and act verbs wait for the element to appear and be enabled.
+  Agents can chain the steps they can predict (`click "text=Next" && click "text=Done"`)
+  instead of spending a round trip per screen.
+- **Navigation-aware actions.** Act verbs wait for any page load they trigger and for
+  the page to settle (DOM quiet, no requests in flight), then report what happened. If a JavaScript `alert`/`confirm` opens, the command returns immediately
   and tells you to run `dialog accept|dismiss`.
 - **Untrusted output.** Page-derived text is wrapped in `<untrusted-page-content>` tags
   so agents treat it as data, not instructions.
